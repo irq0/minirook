@@ -1,5 +1,5 @@
 import http from 'k6/http';
-import { check, fail } from 'k6';
+import { check, fail, sleep } from 'k6';
 import exec from 'k6/execution';
 import { Counter, Gauge } from 'k6/metrics';
 import {
@@ -36,6 +36,18 @@ const OBJECT_SIZE_BYTES = parseInt(__ENV.OBJECT_SIZE_BYTES || '4096', 10);
 const MIXED_WEIGHTS_RAW = __ENV.MIXED_WEIGHTS || 'get=60,put=30,delete=10';
 const PRESEED_RAW = __ENV.PRESEED || '30s';
 const PRESEED_LIST_MAX = parseInt(__ENV.PRESEED_LIST_MAX || '10000', 10);
+// --- client retry / timeout control -------------------------------------------
+// Needed to drive the retry-amplification (metastable failure) case: when RGW parks
+// worker threads, a client that retries aggressively multiplies the offered load
+// exactly when the server can least afford it. Defaults are deliberately inert
+// (no retries, generous timeout) so existing runs are unchanged; the experiments
+// turn them on explicitly.
+const REQUEST_TIMEOUT = __ENV.REQUEST_TIMEOUT || '60s';
+const MAX_RETRIES = parseInt(__ENV.MAX_RETRIES || '0', 10);
+const RETRY_BACKOFF_MS = parseInt(__ENV.RETRY_BACKOFF_MS || '100', 10);
+// Fraction of each backoff interval to remove at random (0 = fixed backoff, and a
+// synchronised retry storm; 1 = full jitter).
+const RETRY_JITTER = parseFloat(__ENV.RETRY_JITTER || '0.5');
 const SCENARIO = __ENV.SCENARIO || '';
 const CONSTANT_RATE = parseInt(__ENV.CONSTANT_RATE || '0', 10);
 const CONSTANT_DURATION = __ENV.CONSTANT_DURATION || '';
@@ -124,6 +136,12 @@ const httpCriticalErrors = new Counter('http_critical_errors');
 const httpSaturationErrors = new Counter('http_saturation_errors');
 const httpClientErrors = new Counter('http_client_errors');
 const mixedSkipped = new Counter('mixed_skipped');
+// Retry accounting: http_retries counts extra attempts (the amplification factor),
+// http_retry_exhausted counts requests that were still failing when attempts ran out,
+// and http_timeouts isolates client-side timeouts (status 0) from server responses.
+const httpRetries = new Counter('http_retries');
+const httpRetryExhausted = new Counter('http_retry_exhausted');
+const httpTimeouts = new Counter('http_timeouts');
 const putObjectSize = new Gauge('put_object_size');
 
 function bandError(status) {
@@ -176,20 +194,61 @@ function signedReq(method, path, headers, query, payload) {
   );
 }
 
+// Status 0 means k6 never got a response (timeout / connection error) — the shape a
+// thread-starved RGW produces. 5xx except 501 are retried the way an AWS SDK would;
+// 503 is included deliberately, because retrying shed load is what turns backpressure
+// into a metastable failure.
+function isRetryable(res) {
+  return res.status === 0 || (res.status >= 500 && res.status !== 501);
+}
+
+function retryDelaySeconds(attempt) {
+  const base = RETRY_BACKOFF_MS * 2 ** (attempt - 1);
+  return (base * (1 - RETRY_JITTER * Math.random())) / 1000;
+}
+
 function doRequest(method, path, extraHeaders, query, payload, tags) {
-  // Only sign Content-Length when we actually send a body. For GET/DELETE
-  // k6's http.request strips Content-Length when payload is null, so signing
-  // it produces a SigV4 mismatch (RGW: "Secret string does not correctly
-  // sign payload") even though PUT works.
-  const headers = { ...(extraHeaders || {}) };
-  if (payload) {
-    headers['Content-Length'] = String(payload.byteLength);
+  const attempts = MAX_RETRIES + 1;
+  // Stable across attempts of the same logical request, like the AWS SDKs' retry
+  // token — lets a server-side log/trace group the attempts of one operation.
+  const invocationId = `${exec.vu.idInTest}-${exec.vu.iterationInInstance}-${Math.floor(
+    Math.random() * 1e9,
+  ).toString(36)}`;
+  let res;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    // Only sign Content-Length when we actually send a body. For GET/DELETE
+    // k6's http.request strips Content-Length when payload is null, so signing
+    // it produces a SigV4 mismatch (RGW: "Secret string does not correctly
+    // sign payload") even though PUT works.
+    const headers = { ...(extraHeaders || {}) };
+    if (payload) {
+      headers['Content-Length'] = String(payload.byteLength);
+    }
+    if (MAX_RETRIES > 0) {
+      headers['amz-sdk-invocation-id'] = invocationId;
+      headers['amz-sdk-request'] = `attempt=${attempt}; max=${attempts}`;
+    }
+    // Re-signed per attempt: the SDK retry headers are part of the signature, and a
+    // long retry chain would otherwise drift outside SigV4's clock-skew window.
+    const signed = signedReq(method, path, headers, query, payload);
+    res = http.request(method, signed.url, payload, {
+      headers: signed.headers,
+      timeout: REQUEST_TIMEOUT,
+      tags: MAX_RETRIES > 0 ? { ...(tags || {}), attempt: String(attempt) } : tags || {},
+    });
+    if (res.status === 0) {
+      httpTimeouts.add(1, { op: (tags && tags.op) || 'unknown' });
+    }
+    if (!isRetryable(res)) break;
+    if (attempt === attempts) {
+      // Retryable, but out of attempts: the amplification that did not help.
+      if (attempts > 1) httpRetryExhausted.add(1, { status: String(res.status) });
+      break;
+    }
+    httpRetries.add(1, { status: String(res.status), attempt: String(attempt) });
+    sleep(retryDelaySeconds(attempt));
   }
-  const signed = signedReq(method, path, headers, query, payload);
-  return http.request(method, signed.url, payload, {
-    headers: signed.headers,
-    tags: tags || {},
-  });
+  return res;
 }
 
 function doPut(bucket, key, phase) {
