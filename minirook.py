@@ -294,6 +294,29 @@ def is_local_image(image_name: str) -> bool:
     return result.returncode == 0
 
 
+def _normalize_image_id(raw: str) -> str:
+    """Strip transport/algorithm prefixes so a Podman `.Id` and a pod's
+    `docker://sha256:<hex>` status imageID can be compared as plain hex."""
+    return raw.strip().removeprefix("docker://").removeprefix("sha256:")
+
+
+def local_image_id(image_name: str) -> str | None:
+    """The local Podman image ID as bare hex, or None if the image can't be inspected.
+
+    This is `podman image inspect .Id` — the config digest, which is precisely the hash
+    Kubernetes echoes back in a pod's status imageID, so the two can be compared to prove
+    the daemons run exactly the build that was pushed. Deliberately not `.Digest`: that is
+    the manifest digest and never shows up in pod status."""
+    result = subprocess.run(
+        ["podman", "image", "inspect", "--format", "{{.Id}}", image_name],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    return _normalize_image_id(result.stdout)
+
+
 def apply_remote_yaml(url: str, transform: Callable[[APIObject], None] | None = None) -> None:
     file_name = url.split("/")[-1]
     log.info(f"Downloading and applying {file_name}...")
@@ -776,31 +799,148 @@ def deploy_rook(ceph_image: str = CEPH_IMAGE) -> None:
 
 
 def load_image_to_minikube(image_name: str) -> None:
-    tar_filename = "custom-rook.tar"
-    log.info(f"Exporting {image_name} from Podman...")
-    run_cmd(["podman", "save", "-o", tar_filename, image_name])
+    # `podman save` of a Ceph image is multi-GB, so stage the tar in the system temp dir
+    # rather than the CWD and remove it unconditionally — `push-image` runs in a rebuild
+    # loop that gets interrupted often, and a stray several-GB tar in the repo is no fun.
+    fd, tar_path = tempfile.mkstemp(prefix="minirook-image-", suffix=".tar")
+    os.close(fd)
+    try:
+        log.info(f"Exporting {image_name} from Podman...")
+        run_cmd(["podman", "save", "-o", tar_path, image_name])
 
-    log.info("Loading image into Minikube's registry...")
-    run_cmd(["minikube", "image", "load", tar_filename])
-    run_cmd(["rm", tar_filename])
+        log.info("Loading image into Minikube's registry...")
+        run_cmd(["minikube", "image", "load", tar_path])
+    finally:
+        Path(tar_path).unlink(missing_ok=True)
 
 
-def upgrade_rook_operator(image_name: str) -> None:
-    log.info(f"Upgrading Rook Operator to use image: [bold cyan]{image_name}[/]", extra={"markup": True})
+def set_ceph_image(image_name: str) -> str | None:
+    """Point the CephCluster's Ceph daemons (mon/mgr/osd/rgw) at `image_name`.
+
+    Returns the image the cluster was configured with *before* the patch (None if unset),
+    so callers can tell a real version change from a same-tag rebuild — the latter leaves
+    the spec untouched, giving Rook no reason to roll anything (see restart_ceph_daemons).
+    """
+    log.info(f"Setting CephCluster daemon image to: [bold cyan]{image_name}[/]", extra={"markup": True})
 
     [cluster] = list(kr8s.get("cephclusters", namespace="rook-ceph"))
+    previous: str | None = cluster.raw.get("spec", {}).get("cephVersion", {}).get("image")
     cluster.patch(
         {
             "spec": {
                 "cephVersion": {
                     "allowUnsupported": True,
                     "image": image_name,
+                    # A locally-loaded image exists only on the node, with no registry to
+                    # pull it from. Kubernetes defaults a `:latest` tag (or an untagged
+                    # ref) to imagePullPolicy=Always, which would send every daemon
+                    # straight to ImagePullBackOff — so pin IfNotPresent explicitly.
+                    "imagePullPolicy": "IfNotPresent",
                 }
             }
         }
     )
 
     log.info("[bold green]CephCluster updated, waiting for reconciliation...[/]", extra={"markup": True})
+    return previous
+
+
+# Rook's `app` label on the Ceph daemon pods. Excludes the operator and the various
+# short-lived job pods (osd-prepare, detect-version, ...), which we don't want to disturb.
+CEPH_DAEMON_APPS = ("rook-ceph-mon", "rook-ceph-mgr", "rook-ceph-osd", "rook-ceph-rgw")
+
+
+def are_ceph_daemons_ready(expected_image: str | None = None) -> bool:
+    """True when every Ceph daemon pod is Ready and none is still terminating.
+
+    Gate this before is_ceph_healthy whenever the daemons are being replaced: the
+    CephCluster's status.ceph.health lags by several seconds, so a bare HEALTH_OK check
+    passes on the pre-restart status and hands back a cluster still coming up.
+
+    Pass `expected_image` after an image change to also require that the pods are actually
+    running it. Rook can take a while to even start rolling, and until it does both the
+    health status and the old pods' Ready conditions stay green — so neither proves the
+    roll happened. Matching any container in the pod is enough (the log-collector and
+    ops-log sidecars run the Ceph image too, but a pod is only rolled as a whole)."""
+    try:
+        pods = [
+            pod
+            for app in CEPH_DAEMON_APPS
+            for pod in kr8s.get("pods", namespace="rook-ceph", label_selector={"app": app})
+        ]
+    except Exception:
+        return False
+
+    if not pods:
+        return False
+
+    for pod in pods:
+        if pod.raw.get("metadata", {}).get("deletionTimestamp"):
+            return False
+        conditions = pod.raw.get("status", {}).get("conditions", [])
+        if not any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions):
+            return False
+        if expected_image is not None:
+            containers = pod.raw.get("spec", {}).get("containers", [])
+            if not any(c.get("image") == expected_image for c in containers):
+                return False
+
+    return True
+
+
+def log_ceph_daemon_image_ids(expected_id: str | None = None) -> None:
+    """Log the image ID each Ceph daemon pod is actually running, and warn on any that
+    don't match `expected_id`. The image *name* on a pod spec proves nothing after a
+    same-tag rebuild — both the stale and the fresh layer answer to `localhost/ceph:wip` —
+    so the ID is the only evidence that the push actually took effect."""
+    pods = [
+        pod for app in CEPH_DAEMON_APPS for pod in kr8s.get("pods", namespace="rook-ceph", label_selector={"app": app})
+    ]
+    if not pods:
+        log.warning("No Ceph daemon pods found; cannot report image IDs.")
+        return
+
+    stale = []
+    for pod in sorted(pods, key=lambda p: str(p.name)):
+        statuses = pod.raw.get("status", {}).get("containerStatuses", [])
+        ids = {_normalize_image_id(s["imageID"]) for s in statuses if s.get("imageID")}
+        if not ids:
+            # Pod hasn't pulled/started its containers yet, so it has no ID to report.
+            log.info(f"  {pod.name}: <not started>")
+            continue
+        log.info(f"  {pod.name}: {', '.join(sorted(i[:12] for i in ids))}")
+        if expected_id is not None and expected_id not in ids:
+            stale.append(str(pod.name))
+
+    if stale:
+        log.warning(
+            f"{len(stale)} pod(s) are NOT running image ID {expected_id[:12] if expected_id else '?'}: "
+            f"{', '.join(stale)}. Re-run with --force-restart to roll them."
+        )
+    elif expected_id is not None:
+        log.info(
+            f"[bold green]All Ceph daemons confirmed on image ID {expected_id[:12]}.[/]",
+            extra={"markup": True},
+        )
+
+
+def restart_ceph_daemons() -> None:
+    """Delete the Ceph daemon pods so the kubelet recreates them from the image now on the
+    node. Needed after loading a rebuilt image under an unchanged tag: the CephCluster spec
+    is identical, so Rook never rolls the daemons and they keep running the stale layer.
+    Their owning deployments still reference the same image name, and IfNotPresent means
+    the kubelet picks up the freshly loaded one."""
+    deleted = 0
+    for app in CEPH_DAEMON_APPS:
+        for pod in kr8s.get("pods", namespace="rook-ceph", label_selector={"app": app}):
+            log.info(f"Deleting pod {pod.name}...")
+            pod.delete()
+            deleted += 1
+
+    if deleted:
+        log.info(f"Deleted {deleted} Ceph daemon pod(s); waiting for them to be recreated.")
+    else:
+        log.warning("No Ceph daemon pods found to restart.")
 
 
 # ==========================================
@@ -4028,7 +4168,7 @@ def build_setup_tasks(
                     load_image_to_minikube(image_name)
                 else:
                     log.info(f"Image [bold]{image_name}[/] will be pulled by the pods.", extra={"markup": True})
-                upgrade_rook_operator(image_name)
+                set_ceph_image(image_name)
                 _wait_for_condition("Ceph HEALTH_OK", is_ceph_healthy, timeout=300, interval=10)
 
     def t_toolbox(ctx: Context) -> None:
@@ -4271,6 +4411,98 @@ def _write_env_file(access: str, secret: str, kms_key: str | None) -> None:
     )
     with open(ENV_FILE, "w") as f:
         f.write(content)
+
+
+@cli.command(
+    "push-image",
+    # short_help (not help) so the command list stays a one-liner while `push-image --help`
+    # still shows the docstring's same-tag caveat, which is the whole point of the command.
+    short_help="Transfer an image from local Podman into Minikube and point the Ceph daemons at it.",
+)
+@click.argument("image_name")
+@click.option(
+    "--force-restart",
+    is_flag=True,
+    help="Restart the Ceph daemons even when the image name changed (normally Rook rolls them itself).",
+)
+@click.option(
+    "--wait/--no-wait",
+    default=True,
+    show_default=True,
+    help="Wait for the daemons to come back Ready and the cluster to report HEALTH_OK.",
+)
+@click.option("--timeout", type=int, default=600, show_default=True, help="Seconds to wait per condition.")
+def push_image_cmd(image_name: str, force_restart: bool, wait: bool, timeout: int) -> None:
+    """Transfer an image from local Podman into Minikube and point the Ceph daemons at it.
+
+    IMAGE_NAME: image in the local Podman store, e.g. localhost/ceph:dev.
+
+    Rebuild-loop shortcut for an already-running cluster: `podman save` the image, load it
+    into Minikube, and patch the CephCluster's cephVersion.image so mon/mgr/osd/rgw run it.
+
+    Rebuilding under the same tag leaves the spec unchanged, so Rook has no reason to roll
+    anything -- in that case the daemon pods are deleted to force them onto the new layer.
+    """
+    if not is_local_image(image_name):
+        raise click.ClickException(
+            f"'{image_name}' is not in the local Podman store (check `podman images`). "
+            f"This command only transfers local images; to have the pods pull from a "
+            f"registry instead, use `setup {image_name} --image-transfer remote`."
+        )
+
+    if not is_minikube_running():
+        raise click.ClickException("Minikube is not running. Run `minirook setup` first.")
+
+    kr8s.api()
+
+    if not list(kr8s.get("cephclusters", namespace="rook-ceph")):
+        raise click.ClickException("No CephCluster found in namespace 'rook-ceph'. Run `minirook setup` first.")
+
+    image_id = local_image_id(image_name)
+    if image_id:
+        log.info(f"Pushing [bold]{image_name}[/] (image ID [bold]{image_id[:12]}[/])", extra={"markup": True})
+    else:
+        log.warning(f"Could not read the image ID for {image_name}; skipping the post-roll ID check.")
+
+    load_image_to_minikube(image_name)
+    previous = set_ceph_image(image_name)
+
+    unchanged = previous == image_name
+    if unchanged or force_restart:
+        reason = (
+            f"image name unchanged ({image_name}) — Rook sees no spec change, so it won't roll them"
+            if unchanged
+            else "--force-restart given"
+        )
+        log.info(f"Restarting Ceph daemons: {reason}.")
+        restart_ceph_daemons()
+        # We deleted the pods ourselves and the image name is already on their specs, so
+        # readiness alone proves the restart completed — no image check needed.
+        expected_image = None
+    else:
+        log.info(
+            f"Image changed from [bold]{previous or '<unset>'}[/] to [bold]{image_name}[/]; leaving the roll to Rook.",
+            extra={"markup": True},
+        )
+        expected_image = image_name
+
+    if wait:
+        _wait_for_condition(
+            "Ceph daemon pods to be Ready",
+            lambda: are_ceph_daemons_ready(expected_image),
+            timeout=timeout,
+            interval=5,
+        )
+        _wait_for_condition("Ceph HEALTH_OK", is_ceph_healthy, timeout=timeout, interval=10)
+        log.info("Ceph daemon image IDs:")
+        log_ceph_daemon_image_ids(image_id)
+        log_rgw_version()
+    else:
+        log.info("Skipping the health wait (--no-wait); check with `kubectl -n rook-ceph get cephcluster`.")
+        # The daemons are mid-roll, so their current IDs would be a snapshot of a moving
+        # target — report the ID to look for instead of a misleading reading.
+        if image_id:
+            log.info(f"Expect the daemons to land on image ID {image_id[:12]}.")
 
 
 @cli.command("forward", help="Port-forward all endpoints for manual testing. Ctrl+C to stop.")
