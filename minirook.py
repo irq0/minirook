@@ -195,6 +195,9 @@ VM_DISK = "60g"
 # through the host firewall, so the VM is repointed at a public one right after start.
 VM_DNS_SERVER = "1.1.1.1"
 OSD_COUNT = 6
+# `setup --amd64-emulation`: registers qemu-user binfmt handlers in the VM kernel so
+# amd64-only images run (emulated) on an arm64 node.
+BINFMT_IMAGE = "docker.io/tonistiigi/binfmt:qemu-v10.2.3"
 # BlueStore defaults to 4 GiB per OSD, which OOMs a single-VM cluster this size.
 OSD_MEMORY_TARGET = "1G"
 OSD_MEMORY_LIMIT = "1500Mi"
@@ -651,6 +654,22 @@ def _fix_minikube_dns(resolver: str = VM_DNS_SERVER) -> None:
         run_cmd(["kubectl", "rollout", "status", "deployment/coredns", "-n", "kube-system", "--timeout=120s"])
     except subprocess.CalledProcessError as e:
         log.warning(f"Could not restart CoreDNS ({e}); pods may not resolve external names.")
+
+
+def _enable_amd64_emulation() -> None:
+    """Let amd64-only images run on an arm64 node via qemu-user. binfmt_misc lives in the
+    VM kernel, so the registration is lost on every `minikube stop/start` and must be
+    re-applied, like the DNS fix. Uses ctr because containerd is in the VM with either
+    minikube runtime (docker or containerd), while the docker CLI is not."""
+    if platform.machine() in ("x86_64", "AMD64"):
+        log.info("Host is amd64 already; skipping amd64 emulation.")
+        return
+    run_cmd([
+        "minikube", "ssh", "--",
+        f"sudo ctr images pull {BINFMT_IMAGE} >/dev/null && "
+        f"sudo ctr run --rm --privileged {BINFMT_IMAGE} minirook-binfmt /usr/bin/binfmt --install amd64",
+    ])
+    log.warning("amd64 emulation enabled: amd64 containers run 5-20x slower; do not trust perf numbers from them.")
 
 
 def start_minikube(
@@ -3967,6 +3986,14 @@ def cli() -> None:
     show_default=True,
     help="Deploy Keystone/Barbican. --no-openstack frees ~3 GiB when only the RADOS path is under test.",
 )
+@click.option(
+    "--amd64-emulation",
+    is_flag=True,
+    help=(
+        "Register qemu-user binfmt handlers in the VM so amd64-only images run on an arm64 "
+        "node (slow, emulated). Lost on `minikube stop/start`; pass it again on every setup run."
+    ),
+)
 def setup_cmd(
     image_name: str | None,
     image_transfer: str,
@@ -3975,13 +4002,14 @@ def setup_cmd(
     cpus: int,
     osds: int,
     openstack: bool,
+    amd64_emulation: bool,
 ) -> None:
     """
     IMAGE_NAME: Optional container image to use for Ceph daemons.
     If provided, the image will be loaded and configured.
     If omitted, the stock image is used.
     """
-    main(image_name, image_transfer, ceph_image, vm_memory, cpus, osds, openstack)
+    main(image_name, image_transfer, ceph_image, vm_memory, cpus, osds, openstack, amd64_emulation)
 
 
 def build_setup_tasks(
@@ -3992,6 +4020,7 @@ def build_setup_tasks(
     cpus: int = VM_CPUS,
     osds: int = OSD_COUNT,
     openstack: bool = True,
+    amd64_emulation: bool = False,
 ) -> list[Task]:
     """Build the setup DAG. Pure construction with no side effects, so the graph can be
     rendered/inspected (render_dag_ascii) or validated without running the pipeline."""
@@ -4013,6 +4042,9 @@ def build_setup_tasks(
         else:
             start_minikube(memory_mb=vm_memory, cpus=cpus, osds=osds)
             kr8s.api()  # initialise the client once minikube's kubeconfig exists
+        # Before the rook task, so an amd64-only --ceph-image/IMAGE_NAME can already start.
+        if amd64_emulation:
+            _enable_amd64_emulation()
 
     def t_rook(ctx: Context) -> None:
         # optional custom Ceph image (folded in here so the only CephCluster
@@ -4157,9 +4189,10 @@ def main(
     cpus: int = VM_CPUS,
     osds: int = OSD_COUNT,
     openstack: bool = True,
+    amd64_emulation: bool = False,
 ) -> None:
     log.info("[bold magenta]Starting Rook-Ceph Test Environment Setup (parallel DAG)[/]", extra={"markup": True})
-    run_dag(build_setup_tasks(image_name, image_transfer, ceph_image, vm_memory, cpus, osds, openstack))
+    run_dag(build_setup_tasks(image_name, image_transfer, ceph_image, vm_memory, cpus, osds, openstack, amd64_emulation))
     log.info("[bold green]All done![/bold green]", extra={"markup": True})
 
 
